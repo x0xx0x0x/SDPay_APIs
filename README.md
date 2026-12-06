@@ -21,10 +21,26 @@ Ningún endpoint crea cobros: cobrar siempre requiere la confirmación de una pe
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env          # completar SDPAY_API_TOKEN y LLM_API_KEY
-.venv/bin/python manage.py runserver
+.venv/bin/python manage.py runserver   # desarrollo; en producción usar Docker/gunicorn
 ```
 
 Requiere Python 3.10 o superior. No usa base de datos.
+
+## Docker (microservicio)
+
+```bash
+cp .env.example .env          # completar SDPAY_API_TOKEN y LLM_API_KEY
+docker build -t sdpay-apis .
+docker run --rm -p 8000:8000 --env-file .env sdpay-apis
+```
+
+- Swagger en `http://127.0.0.1:8000/boletas/api/docs/`.
+- Corre con **gunicorn** (2 procesos × 4 hilos, timeout 180 s), como usuario sin privilegios y con `DJANGO_DEBUG=false`.
+- Las claves **no van en la imagen** (solo se copian `manage.py`, `config/` y `boletas/`): se pasan al correr con `--env-file` o en el panel del hosting.
+- Healthcheck incluido (consulta `/boletas/api/openapi.json`, público).
+- Si otros equipos lo consumen por IP o dominio, agregarlo a `DJANGO_ALLOWED_HOSTS` (ej.: `DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost,192.168.1.20,sdpay-apis.onrender.com`).
+- Puerto distinto: `-e PORT=9000 -p 9000:9000`.
+- Desde otro contenedor en la misma red de Docker: `http://<nombre-del-contenedor>:8000`.
 
 ## Configuración (`.env`)
 
@@ -166,6 +182,7 @@ Respuesta (las partes suman **exactamente** el total):
 ## Estructura
 
 ```
+Dockerfile         imagen del microservicio (gunicorn)
 config/            proyecto Django (settings, urls, wsgi)
 boletas/
   api.py           endpoints y Swagger
