@@ -7,9 +7,10 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "solo-para-desarrollo-cambiar-en-produccion")
-DEBUG = os.environ.get("DJANGO_DEBUG", "true").lower() == "true"
-ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if h.strip()]
+# "or": una variable vacía en el .env (como en .env.example) usa el valor por defecto.
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or "solo-para-desarrollo-cambiar-en-produccion"
+DEBUG = (os.environ.get("DJANGO_DEBUG") or "true").lower() == "true"
+ALLOWED_HOSTS = [h.strip() for h in (os.environ.get("DJANGO_ALLOWED_HOSTS") or "127.0.0.1,localhost").split(",") if h.strip()]
 
 INSTALLED_APPS = ["boletas"]
 
