@@ -1,0 +1,799 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "SD Pay · API de boletas (OCR)",
+    "version": "1.0.0",
+    "description": "Lee boletas con un LLM con visión y divide la cuenta entre personas.\n\n**Flujo típico:** `POST /boletas/api/escanear/` con la foto → la persona revisa (`requiere_revision`) → `POST /boletas/api/dividir/` con las `lineas` y quién consumió qué.\n\n- Montos en **CLP enteros**. Los precios de boletas chilenas incluyen IVA.\n- El modelo lee; el código valida las sumas.\n- **Ningún endpoint crea cobros**: el cobro siempre requiere confirmación humana.\n- Errores siempre como `{\"detail\": \"...\"}`.\n\n**Autenticación:** header `Authorization: Bearer <SDPAY_API_TOKEN>`. En esta página: botón **Authorize** → pegar el token."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Este servidor"
+    },
+    {
+      "url": "http://127.0.0.1:8000",
+      "description": "Local"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Boletas",
+      "description": "Lectura y división de boletas"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/boletas/api/estado/": {
+      "get": {
+        "tags": [
+          "Boletas"
+        ],
+        "summary": "Modelos configurados",
+        "description": "Cadena de modelos (principal y respaldos) cargada desde el `.env`. Nunca devuelve claves. Sirve para comprobar la configuración.",
+        "operationId": "estado",
+        "responses": {
+          "200": {
+            "description": "Configuración actual",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Estado"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoAutenticado"
+          },
+          "405": {
+            "$ref": "#/components/responses/MetodoIncorrecto"
+          }
+        }
+      }
+    },
+    "/boletas/api/escanear/": {
+      "post": {
+        "tags": [
+          "Boletas"
+        ],
+        "summary": "Leer una boleta",
+        "description": "Recibe la foto (JPG, PNG o WEBP, máx. 8 MB), la lee con la cadena de modelos (si uno falla pasa al siguiente) y valida las sumas en código. Tarda ~3 s con Gemini Flash-Lite.\n\nSi `requiere_revision` es `true`, mostrar `motivos_revision` y pedir a la persona que corrija antes de cobrar.",
+        "operationId": "escanear",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "boleta"
+                ],
+                "properties": {
+                  "boleta": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "Foto de la boleta"
+                  }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "imagen_b64"
+                ],
+                "properties": {
+                  "imagen_b64": {
+                    "type": "string",
+                    "description": "Imagen en base64. Acepta el prefijo `data:image/...;base64,`",
+                    "example": "data:image/jpeg;base64,/9j/4AAQSkZJRg..."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Boleta leída y validada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Boleta"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Falta la imagen, base64 inválido o JSON mal formado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "imagen_b64 no es base64 válido."
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoAutenticado"
+          },
+          "405": {
+            "$ref": "#/components/responses/MetodoIncorrecto"
+          },
+          "413": {
+            "description": "Cuerpo mayor a 12 MB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "La imagen es demasiado grande (máximo 8 MB)."
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Imagen vacía, muy grande o en formato no soportado; o configuración del LLM inválida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "Formato no soportado: usa JPG, PNG o WEBP."
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Ningún modelo pudo leer la boleta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "No se pudo leer la boleta con ningún modelo. gemini:gemini-flash-lite-latest -> gemini está saturado (503)"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/boletas/api/dividir/": {
+      "post": {
+        "tags": [
+          "Boletas"
+        ],
+        "summary": "Dividir la cuenta entre personas",
+        "description": "Reparte la boleta según quién consumió qué. Una unidad con varias personas se divide en partes iguales; el descuento se reparte proporcional al consumo; la propina según `propina`. Las partes suman **exactamente** el total (redondeo por mayor resto).\n\nTodas las unidades con precio deben estar asignadas. Las de $0 sin asignar se omiten.",
+        "operationId": "dividir",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DividirPedido"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cuánto paga cada persona",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DividirRespuesta"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Faltan `lineas` o `asignacion`, o tienen formato inválido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "Falta 'asignacion': {id_unidad: [personas]}."
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoAutenticado"
+          },
+          "405": {
+            "$ref": "#/components/responses/MetodoIncorrecto"
+          },
+          "422": {
+            "description": "Asignación incompleta, unidades inexistentes o montos negativos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "detail": "Asignación incompleta. Sin asignar: 1.2 Lomo a lo pobre. "
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Valor de `SDPAY_API_TOKEN` del `.env` del servidor."
+      }
+    },
+    "responses": {
+      "NoAutenticado": {
+        "description": "Token ausente o inválido",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "detail": "Token inválido o ausente: envía Authorization: Bearer <token>."
+            }
+          }
+        }
+      },
+      "MetodoIncorrecto": {
+        "description": "Método HTTP no permitido",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "detail": "Método no permitido, usa POST."
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          }
+        }
+      },
+      "Estado": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "false si la configuración es inválida (ver `detail`)"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Solo si ok=false"
+          },
+          "modo_demo": {
+            "type": "boolean",
+            "description": "true = mock: devuelve una boleta de ejemplo sin leer la foto"
+          },
+          "avisos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Respaldos omitidos (p. ej. sin clave)"
+          },
+          "cadena": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "orden": {
+                  "type": "integer",
+                  "description": "0 = principal"
+                },
+                "proveedor": {
+                  "type": "string",
+                  "enum": [
+                    "gemini",
+                    "openai",
+                    "anthropic",
+                    "mock"
+                  ]
+                },
+                "modelo": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "example": {
+          "ok": true,
+          "modo_demo": false,
+          "avisos": [],
+          "cadena": [
+            {
+              "orden": 0,
+              "proveedor": "gemini",
+              "modelo": "gemini-flash-lite-latest"
+            },
+            {
+              "orden": 1,
+              "proveedor": "openai",
+              "modelo": "nvidia/nemotron-3.5-super-vl:free"
+            }
+          ]
+        }
+      },
+      "Linea": {
+        "type": "object",
+        "description": "Una línea tal como aparece en la boleta",
+        "required": [
+          "descripcion",
+          "cantidad",
+          "precio_unitario",
+          "total_linea"
+        ],
+        "properties": {
+          "descripcion": {
+            "type": "string",
+            "maxLength": 180,
+            "example": "Lomo a lo pobre"
+          },
+          "cantidad": {
+            "type": "integer",
+            "minimum": 1,
+            "example": 2
+          },
+          "precio_unitario": {
+            "type": "integer",
+            "minimum": 0,
+            "example": 8900
+          },
+          "total_linea": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monto bruto de la línea (antes de descuentos)",
+            "example": 17800
+          }
+        }
+      },
+      "Unidad": {
+        "type": "object",
+        "description": "Una unidad asignable a personas. Las de $0 no se incluyen.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`<n° línea>.<n° unidad>`, desde 1",
+            "example": "1.2"
+          },
+          "descripcion": {
+            "type": "string",
+            "example": "Lomo a lo pobre"
+          },
+          "precio_clp": {
+            "type": "integer",
+            "example": 8900
+          }
+        }
+      },
+      "ItemCobro": {
+        "type": "object",
+        "description": "Ítem por unidad, con el descuento ya repartido. Listo para cobrar a cada persona.",
+        "properties": {
+          "descripcion": {
+            "type": "string",
+            "example": "Lomo a lo pobre (1/2)"
+          },
+          "monto_clp": {
+            "type": "integer",
+            "example": 8900
+          }
+        }
+      },
+      "Boleta": {
+        "type": "object",
+        "properties": {
+          "comercio": {
+            "type": "string",
+            "example": "Picada Los Amigos"
+          },
+          "fecha": {
+            "type": "string",
+            "nullable": true,
+            "description": "Como aparece en la boleta (normalmente AAAA-MM-DD)",
+            "example": "2026-12-05"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemCobro"
+            }
+          },
+          "lineas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Linea"
+            },
+            "description": "Para corregir (HU-24) y para `/dividir/`"
+          },
+          "unidades": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Unidad"
+            },
+            "description": "Ids para la `asignacion` de `/dividir/`"
+          },
+          "subtotal_clp": {
+            "type": "integer",
+            "description": "Suma de líneas menos descuento",
+            "example": 31300
+          },
+          "descuento_clp": {
+            "type": "integer",
+            "example": 0
+          },
+          "propina_sugerida_clp": {
+            "type": "integer",
+            "description": "Solo la impresa; 0 si no aparece (no se inventa)",
+            "example": 3130
+          },
+          "total_clp": {
+            "type": "integer",
+            "description": "Total calculado: subtotal + propina",
+            "example": 34430
+          },
+          "total_impreso_clp": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Total que dice la boleta",
+            "example": 34430
+          },
+          "suma_items_clp": {
+            "type": "integer",
+            "description": "Suma de `items`",
+            "example": 31300
+          },
+          "suma_cuadrada": {
+            "type": "boolean",
+            "description": "Equivale a `!requiere_revision`"
+          },
+          "requiere_revision": {
+            "type": "boolean",
+            "description": "true = algo no cuadra o no se pudo leer: la persona debe revisar"
+          },
+          "motivos_revision": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": []
+          },
+          "notas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Información que no bloquea (p. ej. pre-cuenta)",
+            "example": [
+              "Es una pre-cuenta, no válida como boleta"
+            ]
+          },
+          "alerta_prompt_injection": {
+            "type": "boolean",
+            "description": "La boleta contenía texto con instrucciones sospechosas (se ignoró)"
+          },
+          "alerta_detalle": {
+            "type": "string",
+            "nullable": true
+          },
+          "provider_usado": {
+            "type": "string",
+            "description": "`proveedor:modelo` que leyó la boleta, o `mock`",
+            "example": "gemini:gemini-flash-lite-latest"
+          },
+          "uso_respaldo": {
+            "type": "boolean",
+            "description": "true = falló el principal y leyó un respaldo"
+          },
+          "segundos": {
+            "type": "number",
+            "example": 3.1
+          }
+        },
+        "example": {
+          "comercio": "Picada Los Amigos",
+          "fecha": "2026-12-05",
+          "items": [
+            {
+              "descripcion": "Lomo a lo pobre (1/2)",
+              "monto_clp": 8900
+            },
+            {
+              "descripcion": "Lomo a lo pobre (2/2)",
+              "monto_clp": 8900
+            },
+            {
+              "descripcion": "Papas fritas",
+              "monto_clp": 4500
+            },
+            {
+              "descripcion": "Shop (1/3)",
+              "monto_clp": 3000
+            },
+            {
+              "descripcion": "Shop (2/3)",
+              "monto_clp": 3000
+            },
+            {
+              "descripcion": "Shop (3/3)",
+              "monto_clp": 3000
+            }
+          ],
+          "lineas": [
+            {
+              "descripcion": "Lomo a lo pobre",
+              "cantidad": 2,
+              "precio_unitario": 8900,
+              "total_linea": 17800
+            },
+            {
+              "descripcion": "Papas fritas",
+              "cantidad": 1,
+              "precio_unitario": 4500,
+              "total_linea": 4500
+            },
+            {
+              "descripcion": "Pebre",
+              "cantidad": 1,
+              "precio_unitario": 0,
+              "total_linea": 0
+            },
+            {
+              "descripcion": "Shop",
+              "cantidad": 3,
+              "precio_unitario": 3000,
+              "total_linea": 9000
+            }
+          ],
+          "unidades": [
+            {
+              "id": "1.1",
+              "descripcion": "Lomo a lo pobre",
+              "precio_clp": 8900
+            },
+            {
+              "id": "1.2",
+              "descripcion": "Lomo a lo pobre",
+              "precio_clp": 8900
+            },
+            {
+              "id": "2.1",
+              "descripcion": "Papas fritas",
+              "precio_clp": 4500
+            },
+            {
+              "id": "4.1",
+              "descripcion": "Shop",
+              "precio_clp": 3000
+            },
+            {
+              "id": "4.2",
+              "descripcion": "Shop",
+              "precio_clp": 3000
+            },
+            {
+              "id": "4.3",
+              "descripcion": "Shop",
+              "precio_clp": 3000
+            }
+          ],
+          "subtotal_clp": 31300,
+          "descuento_clp": 0,
+          "propina_sugerida_clp": 3130,
+          "total_clp": 34430,
+          "total_impreso_clp": 34430,
+          "suma_items_clp": 31300,
+          "suma_cuadrada": true,
+          "requiere_revision": false,
+          "motivos_revision": [],
+          "notas": [],
+          "alerta_prompt_injection": false,
+          "alerta_detalle": null,
+          "provider_usado": "gemini:gemini-flash-lite-latest",
+          "uso_respaldo": false,
+          "segundos": 3.1
+        }
+      },
+      "DividirPedido": {
+        "type": "object",
+        "required": [
+          "lineas",
+          "asignacion"
+        ],
+        "properties": {
+          "lineas": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Linea"
+            },
+            "description": "Las `lineas` de `/escanear/` (corregidas si hizo falta)"
+          },
+          "descuento_clp": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "propina_clp": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Normalmente `propina_sugerida_clp`"
+          },
+          "propina": {
+            "type": "string",
+            "enum": [
+              "proporcional",
+              "iguales",
+              "sin"
+            ],
+            "default": "proporcional",
+            "description": "`proporcional` al consumo, en partes `iguales`, o `sin` propina"
+          },
+          "asignacion": {
+            "type": "object",
+            "description": "`{id_unidad: [personas]}`. Varias personas = unidad compartida en partes iguales.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 60
+              }
+            }
+          }
+        },
+        "example": {
+          "lineas": [
+            {
+              "descripcion": "Lomo a lo pobre",
+              "cantidad": 2,
+              "precio_unitario": 8900,
+              "total_linea": 17800
+            },
+            {
+              "descripcion": "Papas fritas",
+              "cantidad": 1,
+              "precio_unitario": 4500,
+              "total_linea": 4500
+            },
+            {
+              "descripcion": "Pebre",
+              "cantidad": 1,
+              "precio_unitario": 0,
+              "total_linea": 0
+            },
+            {
+              "descripcion": "Shop",
+              "cantidad": 3,
+              "precio_unitario": 3000,
+              "total_linea": 9000
+            }
+          ],
+          "descuento_clp": 0,
+          "propina_clp": 3130,
+          "propina": "proporcional",
+          "asignacion": {
+            "1.1": [
+              "Ana"
+            ],
+            "1.2": [
+              "Benja"
+            ],
+            "2.1": [
+              "Ana",
+              "Benja",
+              "Caro"
+            ],
+            "4.1": [
+              "Ana"
+            ],
+            "4.2": [
+              "Benja"
+            ],
+            "4.3": [
+              "Caro"
+            ]
+          }
+        }
+      },
+      "Parte": {
+        "type": "object",
+        "properties": {
+          "persona": {
+            "type": "string",
+            "example": "Ana"
+          },
+          "consumo": {
+            "type": "integer",
+            "example": 13400
+          },
+          "descuento": {
+            "type": "integer",
+            "example": 0
+          },
+          "propina": {
+            "type": "integer",
+            "example": 1340
+          },
+          "total": {
+            "type": "integer",
+            "description": "consumo - descuento + propina",
+            "example": 14740
+          },
+          "detalle": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "example": [
+              "Lomo a lo pobre",
+              "Papas fritas (1/3)",
+              "Shop"
+            ]
+          }
+        }
+      },
+      "DividirRespuesta": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "description": "Suma exacta de todas las partes",
+            "example": 34430
+          },
+          "propina_incluida": {
+            "type": "integer",
+            "example": 3130
+          },
+          "modo_propina": {
+            "type": "string",
+            "enum": [
+              "proporcional",
+              "iguales"
+            ]
+          },
+          "partes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Parte"
+            }
+          }
+        }
+      }
+    }
+  }
+}
