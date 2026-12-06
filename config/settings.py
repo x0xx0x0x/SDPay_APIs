@@ -30,8 +30,8 @@ USE_TZ = True
 LANGUAGE_CODE = "es-cl"
 TIME_ZONE = "America/Santiago"
 
-# Una foto de 8 MB en base64 pesa ~11 MB: subir el límite de Django (2,5 MB por defecto).
-DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
+# Fotos de celular de hasta 25 MB; en base64 (JSON) pesan ~33,4 MB: subir el límite de Django (2,5 MB por defecto).
+DATA_UPLOAD_MAX_MEMORY_SIZE = 36 * 1024 * 1024
 
 # Auth igual al chatbot del equipo: OAuth2 client credentials → JWT HS256 (boletas/auth.py).
 # Sin estas variables, los endpoints protegidos responden 503 (nunca quedan abiertos).

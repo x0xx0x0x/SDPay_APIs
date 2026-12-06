@@ -154,7 +154,7 @@
           "Boletas"
         ],
         "summary": "Leer una boleta",
-        "description": "Recibe la foto (JPG, PNG o WEBP, máx. 8 MB), la lee con la cadena de modelos (si uno falla pasa al siguiente) y valida las sumas en código. Tarda ~3 s con Gemini Flash-Lite.\n\nSi `requiere_revision` es `true`, mostrar `motivos_revision` y pedir a la persona que corrija antes de cobrar.",
+        "description": "Recibe la foto tal como sale del celular (JPG, PNG, WEBP o HEIC de iPhone; máx. 25 MB, sin RAW). El servidor corrige la rotación, la achica a 2048 px (JPEG 85) y borra los metadatos (GPS) antes de enviarla al modelo: el costo en tokens es el mismo para cualquier tamaño. Luego la lee con la cadena de modelos (si uno falla pasa al siguiente) y valida las sumas en código. Tarda ~3 s con Gemini Flash-Lite.\n\n**Cuándo pedir otra foto:**\n- `422` con `detail.reintentar_foto: true` (`FOTO_NO_LEGIBLE`, `VARIAS_BOLETAS`, `SIN_ITEMS`): la foto no sirve; mostrar `detail.message` y `detail.consejos`.\n- `200` con `reintentar_foto: true`: se leyó pero las sumas no cuadran; mostrar `mensaje_usuario` y ofrecer sacar otra foto o corregir a mano (`motivos_revision`).\n- `200` con `requiere_revision: true` y `reintentar_foto: false`: texto sospechoso ignorado; revisar antes de cobrar.\n\nRecomendado en la app: achicar la foto en el teléfono antes de subirla (ver README); igual se aceptan fotos originales.",
         "operationId": "escanear",
         "requestBody": {
           "required": true,
@@ -169,7 +169,7 @@
                   "boleta": {
                     "type": "string",
                     "format": "binary",
-                    "description": "Foto de la boleta"
+                    "description": "Foto de la boleta (JPG, PNG, WEBP o HEIC; máx. 25 MB)"
                   }
                 }
               }
@@ -222,27 +222,102 @@
             "$ref": "#/components/responses/MetodoIncorrecto"
           },
           "413": {
-            "description": "Cuerpo mayor a 12 MB",
+            "description": "Cuerpo mayor a 36 MB (foto de 25 MB en base64)",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
                 },
                 "example": {
-                  "detail": "La imagen es demasiado grande (máximo 8 MB)."
+                  "detail": "La foto es demasiado grande (máximo 25 MB). Usa el modo de foto estándar de la cámara."
                 }
               }
             }
           },
           "422": {
-            "description": "Imagen vacía, muy grande o en formato no soportado; o configuración del LLM inválida",
+            "description": "La foto no sirve (pedir otra) o el archivo no es válido",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FotoNoLegible"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
                 },
-                "example": {
-                  "detail": "Formato no soportado: usa JPG, PNG o WEBP."
+                "examples": {
+                  "foto_no_legible": {
+                    "summary": "Foto borrosa o cortada",
+                    "value": {
+                      "detail": {
+                        "error_code": "FOTO_NO_LEGIBLE",
+                        "message": "No pudimos leer la boleta: vuelve a sacar la foto.",
+                        "reintentar_foto": true,
+                        "motivos": [
+                          "La imagen está muy borrosa"
+                        ],
+                        "consejos": [
+                          "Buena luz, sin sombras ni reflejos.",
+                          "La boleta completa en la foto, de arriba abajo.",
+                          "El teléfono quieto y paralelo a la boleta.",
+                          "Enfoca tocando la pantalla sobre el texto."
+                        ]
+                      }
+                    }
+                  },
+                  "varias_boletas": {
+                    "summary": "Más de una boleta",
+                    "value": {
+                      "detail": {
+                        "error_code": "VARIAS_BOLETAS",
+                        "message": "Hay más de una boleta en la foto: saca una foto por boleta.",
+                        "reintentar_foto": true,
+                        "motivos": [
+                          "Hay varias boletas en la imagen"
+                        ],
+                        "consejos": [
+                          "Buena luz, sin sombras ni reflejos.",
+                          "La boleta completa en la foto, de arriba abajo.",
+                          "El teléfono quieto y paralelo a la boleta.",
+                          "Enfoca tocando la pantalla sobre el texto."
+                        ]
+                      }
+                    }
+                  },
+                  "sin_items": {
+                    "summary": "No es una boleta con detalle (voucher, carta)",
+                    "value": {
+                      "detail": {
+                        "error_code": "SIN_ITEMS",
+                        "message": "La foto no es una boleta con detalle (parece un voucher o la carta): fotografía la boleta donde aparece lo consumido.",
+                        "reintentar_foto": true,
+                        "motivos": [
+                          "Es un voucher de pago"
+                        ],
+                        "consejos": [
+                          "Buena luz, sin sombras ni reflejos.",
+                          "La boleta completa en la foto, de arriba abajo.",
+                          "El teléfono quieto y paralelo a la boleta.",
+                          "Enfoca tocando la pantalla sobre el texto."
+                        ]
+                      }
+                    }
+                  },
+                  "formato": {
+                    "summary": "Formato no soportado",
+                    "value": {
+                      "detail": "Las fotos RAW (DNG, ProRAW) no se aceptan: usa el modo de foto estándar (JPG o HEIC)."
+                    }
+                  },
+                  "muy_grande": {
+                    "summary": "Más de 25 MB",
+                    "value": {
+                      "detail": "La foto pesa 31.2 MB; el máximo es 25 MB. Usa el modo de foto estándar de la cámara (no RAW ni máxima resolución)."
+                    }
+                  }
                 }
               }
             }
@@ -673,6 +748,54 @@
           "segundos": {
             "type": "number",
             "example": 3.1
+          },
+          "reintentar_foto": {
+            "type": "boolean",
+            "description": "true = la lectura no cuadra: ofrecer sacar otra foto o corregir a mano"
+          },
+          "mensaje_usuario": {
+            "type": "string",
+            "nullable": true,
+            "description": "Texto listo para mostrar cuando hay que revisar; null si todo cuadra",
+            "example": null
+          },
+          "imagen": {
+            "type": "object",
+            "description": "Cómo llegó la foto y qué se envió al modelo",
+            "properties": {
+              "formato_original": {
+                "type": "string",
+                "enum": [
+                  "jpeg",
+                  "png",
+                  "webp",
+                  "heic"
+                ]
+              },
+              "ancho_original": {
+                "type": "integer"
+              },
+              "alto_original": {
+                "type": "integer"
+              },
+              "kb_original": {
+                "type": "integer"
+              },
+              "normalizada": {
+                "type": "boolean",
+                "description": "true = se rotó/achicó/re-codificó"
+              },
+              "ancho_enviado": {
+                "type": "integer"
+              },
+              "alto_enviado": {
+                "type": "integer"
+              },
+              "kb_enviado": {
+                "type": "integer"
+              }
+            },
+            "nullable": true
           }
         },
         "example": {
@@ -776,7 +899,19 @@
           "alerta_detalle": null,
           "provider_usado": "gemini:gemini-flash-lite-latest",
           "uso_respaldo": false,
-          "segundos": 3.1
+          "segundos": 3.1,
+          "reintentar_foto": false,
+          "mensaje_usuario": null,
+          "imagen": {
+            "formato_original": "heic",
+            "ancho_original": 4032,
+            "alto_original": 3024,
+            "kb_original": 2870,
+            "normalizada": true,
+            "ancho_enviado": 2048,
+            "alto_enviado": 1536,
+            "kb_enviado": 185
+          }
         }
       },
       "DividirPedido": {
@@ -983,6 +1118,46 @@
           "expires_in": {
             "type": "integer",
             "example": 3600
+          }
+        }
+      },
+      "FotoNoLegible": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "error_code": {
+                "type": "string",
+                "enum": [
+                  "FOTO_NO_LEGIBLE",
+                  "VARIAS_BOLETAS",
+                  "SIN_ITEMS"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Texto para mostrar a la persona"
+              },
+              "reintentar_foto": {
+                "type": "boolean",
+                "description": "Siempre true: pedir otra foto"
+              },
+              "motivos": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Lo que reportó el modelo"
+              },
+              "consejos": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Cómo sacar una mejor foto"
+              }
+            }
           }
         }
       }

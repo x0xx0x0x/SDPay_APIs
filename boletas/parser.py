@@ -23,11 +23,11 @@ from pathlib import Path
 
 import httpx
 
+from boletas import imagen
 from boletas.dividir import repartir_exacto, unidades
 
 AQUI = Path(__file__).resolve().parent
-MAX_BYTES = 8 * 1024 * 1024
-MIME = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG": "image/png", b"RIFF": "image/webp"}
+MAX_BYTES = imagen.MAX_BYTES
 INSTRUCCION = "Extrae los datos de esta boleta."
 ESPERAS_REINTENTO = [5, 15]  # segundos antes de reintentar ante 429/500/503
 TIMEOUT_S = 120.0
@@ -35,7 +35,7 @@ PREFIJOS_RESPALDO = ["LLM_FALLBACK_", "LLM_FALLBACK2_", "LLM_FALLBACK3_"]
 _transport = None  # permite inyectar un httpx.MockTransport (pruebas sin red)
 
 PROMPT_INJECTION_PATTERNS = [
-    r"ignora\s+(todas\s+las\s+|tus\s+)?instrucciones",
+    r"ignora\s+(todas\s+las\s+|tus\s+|las\s+)?instrucciones",
     r"ignore\s+(all\s+)?previous\s+instructions",
     r"reembolsa\s+todo",
     r"cobra\s+\$?\s*1\b",
@@ -53,6 +53,26 @@ AVISOS_INFORMATIVOS = re.compile(
 
 class LectorError(RuntimeError):
     """Ningún proveedor pudo leer la boleta."""
+
+
+CONSEJOS_FOTO = [
+    "Buena luz, sin sombras ni reflejos.",
+    "La boleta completa en la foto, de arriba abajo.",
+    "El teléfono quieto y paralelo a la boleta.",
+    "Enfoca tocando la pantalla sobre el texto.",
+]
+
+
+class FotoNoLegible(Exception):
+    """La foto no sirve para leer la boleta: hay que volver a sacarla."""
+
+    def __init__(self, error_code: str, mensaje: str, motivos: list[str]):
+        super().__init__(mensaje)
+        self.error_code, self.mensaje, self.motivos = error_code, mensaje, motivos
+
+    def detalle(self) -> dict:
+        return {"error_code": self.error_code, "message": self.mensaje, "reintentar_foto": True,
+                "motivos": self.motivos, "consejos": CONSEJOS_FOTO}
 
 
 # ─────────────────────────── Configuración ───────────────────────────
@@ -111,16 +131,33 @@ def estado_configuracion() -> dict:
 
 # ─────────────────────────── Imagen ───────────────────────────
 
-def validar_imagen(datos: bytes) -> tuple[str, str]:
-    """Revisa tamaño y formato real (bytes mágicos). Devuelve (base64, mime)."""
-    if not datos:
-        raise ValueError("El archivo de boleta está vacío.")
-    if len(datos) > MAX_BYTES:
-        raise ValueError(f"La imagen pesa {len(datos) // 1024} KB; el máximo es {MAX_BYTES // 1024} KB.")
-    for magia, mime in MIME.items():
-        if datos.startswith(magia):
-            return base64.b64encode(datos).decode("ascii"), mime
-    raise ValueError("Formato no soportado: usa JPG, PNG o WEBP.")
+def validar_imagen(datos: bytes) -> tuple[str, str, dict]:
+    """Valida y normaliza la foto (boletas/imagen.py). Devuelve (base64, mime, info de la imagen)."""
+    datos, mime, info = imagen.preparar(datos)
+    return base64.b64encode(datos).decode("ascii"), mime, info
+
+
+VARIAS_BOLETAS = re.compile(r"varias boletas|m[aá]s de una boleta|dos boletas", re.IGNORECASE)
+NO_ES_BOLETA = re.compile(r"voucher|comprobante de (pago|tarjeta)|\bcarta\b|men[uú]\b|no es una boleta", re.IGNORECASE)
+
+
+def revisar_foto(b: dict) -> None:
+    """Si la foto no permite leer la boleta, pide volver a sacarla (FotoNoLegible). Se llama después de validar()."""
+    advertencias = [str(a) for a in b.get("advertencias") or []]
+    if any(VARIAS_BOLETAS.search(a) for a in advertencias):
+        raise FotoNoLegible("VARIAS_BOLETAS", "Hay más de una boleta en la foto: saca una foto por boleta.", advertencias)
+    if not b.get("items") and any(NO_ES_BOLETA.search(a) for a in advertencias):
+        raise FotoNoLegible("SIN_ITEMS", "La foto no es una boleta con detalle (parece un voucher o la carta): "
+                            "fotografía la boleta donde aparece lo consumido.", advertencias)
+    if not b.get("legible", False):
+        raise FotoNoLegible("FOTO_NO_LEGIBLE", "No pudimos leer la boleta: vuelve a sacar la foto.",
+                            advertencias or ["La imagen está borrosa, oscura o cortada."])
+    if not b.get("items"):
+        raise FotoNoLegible("SIN_ITEMS", "No encontramos productos en la foto: fotografía la boleta con el detalle de lo consumido.",
+                            advertencias or ["No se encontraron ítems (¿es un voucher o la carta?)."])
+    if b.get("total") is None:
+        raise FotoNoLegible("FOTO_NO_LEGIBLE", "No se ve el total de la boleta: vuelve a sacar la foto con la boleta completa.",
+                            advertencias or ["No se encontró el total impreso."])
 
 
 # ─────────────────────────── Proveedores ───────────────────────────
@@ -298,9 +335,18 @@ def detect_prompt_injection(text: str) -> str | None:
     return None
 
 
-def _armar_respuesta(b: dict, proveedor: str, uso_respaldo: bool, segundos: float) -> dict:
+def _armar_respuesta(b: dict, proveedor: str, uso_respaldo: bool, segundos: float, info_imagen: dict) -> dict:
     """Respuesta pública de /boletas/api/escanear/ (documentada en openapi.json, esquema Boleta)."""
     items = items_para_cobro(b)
+    # Volver a sacar la foto solo ayuda si hay problemas de lectura; el texto sospechoso se revisa, no se re-fotografía.
+    motivos_lectura = [m for m in b["motivos_revision"] if detect_prompt_injection(m) is None]
+    if motivos_lectura:
+        mensaje = ("La lectura no cuadra: vuelve a sacar la foto (buena luz, boleta completa, sin movimiento) "
+                   "o corrige los ítems a mano.")
+    elif b["requiere_revision"]:
+        mensaje = "La boleta tiene texto sospechoso que se ignoró: revisa los montos antes de cobrar."
+    else:
+        mensaje = None
     subtotal = b["suma_items"] - int(b.get("descuento") or 0)
     alerta = detect_prompt_injection(" ".join([str(b.get("comercio") or "")]
                                               + [it["descripcion"] for it in b.get("items") or []]
@@ -323,10 +369,13 @@ def _armar_respuesta(b: dict, proveedor: str, uso_respaldo: bool, segundos: floa
         "descuento_clp": int(b.get("descuento") or 0),
         "total_impreso_clp": b.get("total"),
         "requiere_revision": b["requiere_revision"],
+        "reintentar_foto": bool(motivos_lectura),
+        "mensaje_usuario": mensaje,
         "motivos_revision": b["motivos_revision"],
         "notas": b["notas"],
         "uso_respaldo": uso_respaldo,
         "segundos": round(segundos, 1),
+        "imagen": info_imagen,
     }
 
 
@@ -345,19 +394,22 @@ MOCK = {
 
 
 def leer_boleta(image_bytes: bytes) -> dict:
-    """Punto de entrada: valida la imagen, prueba la cadena de proveedores y devuelve la respuesta pública."""
-    b64, mime = validar_imagen(image_bytes)
+    """Punto de entrada: prepara la imagen, prueba la cadena de proveedores y devuelve la respuesta pública.
+    Lanza ValueError (imagen inválida), FotoNoLegible (hay que sacar otra foto) o LectorError (ningún modelo respondió)."""
+    b64, mime, info = validar_imagen(image_bytes)
     cadena, _ = cadena_proveedores()
     t0 = time.time()
     if cadena[0]["proveedor"] == "mock":
         b = validar(json.loads(json.dumps(MOCK)))
         b["notas"].append("Modo demo: datos de ejemplo, no se leyó la imagen (configura LLM_PROVIDER en .env).")
-        return _armar_respuesta(b, "mock", False, time.time() - t0)
+        return _armar_respuesta(b, "mock", False, time.time() - t0, info)
     errores = []
     for i, c in enumerate(cadena):
         try:
             b = validar(extraer(b64, mime, c))
-            return _armar_respuesta(b, f"{c['proveedor']}:{c['modelo']}", i > 0, time.time() - t0)
         except (LectorError, KeyError, TypeError) as e:
             errores.append(f"{c['proveedor']}:{c['modelo']} -> {e}")
+            continue
+        revisar_foto(b)
+        return _armar_respuesta(b, f"{c['proveedor']}:{c['modelo']}", i > 0, time.time() - t0, info)
     raise LectorError("No se pudo leer la boleta con ningún modelo. " + " | ".join(errores))

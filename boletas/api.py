@@ -9,6 +9,7 @@
 Autenticación (igual al chatbot del equipo, ver boletas/auth.py):
     POST /api/v1/auth/token (client credentials) -> JWT; luego "Authorization: Bearer <JWT>".
 Errores: {"detail": "..."} con 400/405/413/422/502; los de auth son {"detail": {"error_code", "message"}} (401/503).
+Foto que no se puede leer: 422 {"detail": {"error_code": "FOTO_NO_LEGIBLE"|"SIN_ITEMS", "reintentar_foto": true, ...}}.
 Ningún endpoint crea cobros: cobrar siempre requiere la confirmación de una persona.
 """
 import base64
@@ -24,7 +25,7 @@ from django.views.decorators.http import require_GET
 from boletas import auth, parser
 from boletas.dividir import dividir, unidades
 
-MAX_CUERPO = 12 * 1024 * 1024  # base64 de una imagen de 8 MB
+MAX_CUERPO = 36 * 1024 * 1024  # base64 de una foto de 25 MB (~33,4 MB) + margen
 OPENAPI = parser.AQUI / "openapi.json"
 
 
@@ -67,7 +68,7 @@ def estado(request):
 @api_view("POST")
 def escanear(request):
     if int(request.headers.get("Content-Length") or 0) > MAX_CUERPO:
-        return _error("La imagen es demasiado grande (máximo 8 MB).", 413)
+        return _error("La foto es demasiado grande (máximo 25 MB). Usa el modo de foto estándar de la cámara.", 413)
     try:
         if request.FILES.get("boleta"):
             imagen = request.FILES["boleta"].read()
@@ -80,6 +81,8 @@ def escanear(request):
             except (binascii.Error, ValueError):
                 return _error("imagen_b64 no es base64 válido.", 400)
         return JsonResponse(parser.leer_boleta(imagen))
+    except parser.FotoNoLegible as e:  # la foto no sirve: la app debe pedir otra
+        return JsonResponse({"detail": e.detalle()}, status=422)
     except ValueError as e:  # imagen vacía, muy grande o formato no soportado; configuración inválida
         return _error(str(e), 422)
     except parser.LectorError as e:
