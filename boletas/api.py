@@ -6,23 +6,22 @@
     GET  /boletas/api/docs/         Swagger UI (documentación interactiva)
     GET  /boletas/api/openapi.json  especificación OpenAPI 3 (boletas/openapi.json)
 
-Autenticación: "Authorization: Bearer <SDPAY_API_TOKEN>".
-Errores: {"detail": "..."} con 400/401/405/413/422/502.
+Autenticación (igual al chatbot del equipo, ver boletas/auth.py):
+    POST /api/v1/auth/token (client credentials) -> JWT; luego "Authorization: Bearer <JWT>".
+Errores: {"detail": "..."} con 400/405/413/422/502; los de auth son {"detail": {"error_code", "message"}} (401/503).
 Ningún endpoint crea cobros: cobrar siempre requiere la confirmación de una persona.
 """
 import base64
 import binascii
-import hmac
 import json
 from functools import wraps
 
-from django.conf import settings
 from django.http import HttpResponse, JsonResponse
 from django.urls import reverse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET
 
-from boletas import parser
+from boletas import auth, parser
 from boletas.dividir import dividir, unidades
 
 MAX_CUERPO = 12 * 1024 * 1024  # base64 de una imagen de 8 MB
@@ -33,22 +32,18 @@ def _error(detalle: str, codigo: int) -> JsonResponse:
     return JsonResponse({"detail": detalle}, status=codigo)
 
 
-def _token_valido(request) -> bool:
-    auth = request.headers.get("Authorization", "")
-    token = settings.SDPAY_API_TOKEN
-    return bool(token) and auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], token)
-
-
 def api_view(metodo: str):
-    """Método permitido + token Bearer + errores en JSON."""
+    """Método permitido + JWT Bearer (boletas/auth.py) + errores en JSON."""
     def deco(vista):
         @csrf_exempt  # API sin cookies: se autentica solo con el token
         @wraps(vista)
         def envuelta(request, *args, **kwargs):
             if request.method != metodo:
                 return _error(f"Método no permitido, usa {metodo}.", 405)
-            if not _token_valido(request):
-                return _error("Token inválido o ausente: envía Authorization: Bearer <token>.", 401)
+            try:
+                auth.require_token(request)
+            except auth.AuthError as e:
+                return e.response()
             return vista(request, *args, **kwargs)
         return envuelta
     return deco

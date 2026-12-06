@@ -8,6 +8,7 @@ Una foto → un LLM con visión → JSON con forma fija → el código valida la
 
 | Método | Ruta | Qué hace |
 |---|---|---|
+| `POST` | `/api/v1/auth/token` | Obtener el token (JWT) |
 | `GET` | `/boletas/api/estado/` | Modelos configurados (sin claves) |
 | `POST` | `/boletas/api/escanear/` | Lee una boleta desde una foto |
 | `POST` | `/boletas/api/dividir/` | Divide la cuenta según quién consumió qué |
@@ -20,7 +21,7 @@ Ningún endpoint crea cobros: cobrar siempre requiere la confirmación de una pe
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env          # completar SDPAY_API_TOKEN y LLM_API_KEY
+cp .env.example .env          # completar AUTH_* y LLM_API_KEY
 .venv/bin/python manage.py runserver   # desarrollo; en producción usar Docker/gunicorn
 ```
 
@@ -29,7 +30,7 @@ Requiere Python 3.10 o superior. No usa base de datos.
 ## Docker (microservicio)
 
 ```bash
-cp .env.example .env          # completar SDPAY_API_TOKEN y LLM_API_KEY
+cp .env.example .env          # completar AUTH_* y LLM_API_KEY
 docker build -t sdpay-apis .
 docker run --rm -p 8000:8000 --env-file .env sdpay-apis
 ```
@@ -46,16 +47,18 @@ docker run --rm -p 8000:8000 --env-file .env sdpay-apis
 
 La API se configura solo con variables de entorno (sin cambiar código):
 
-- `SDPAY_API_TOKEN`, `LLM_*`, `DJANGO_SECRET_KEY` y `DJANGO_DEBUG=false` en el entorno del servidor (o en su gestor de secretos).
+- `AUTH_*`, `LLM_*`, `DJANGO_SECRET_KEY` y `DJANGO_DEBUG=false` en el entorno del servidor (o en su gestor de secretos).
 - `DJANGO_ALLOWED_HOSTS` con el dominio o IP por el que se llama a la API.
 - En Cloud Run la URL `*.run.app` se acepta sola (Cloud Run define `K_SERVICE`) y el puerto se toma de `PORT`.
-- Quien consume la API (p. ej. el backend del equipo) guarda la URL y el token en su propio entorno y llama de servidor a servidor con `Authorization: Bearer <token>`.
+- Quien consume la API (p. ej. el backend del equipo) guarda la URL, `client_id` y `client_secret` en su propio entorno, pide el token y llama de servidor a servidor con `Authorization: Bearer <token>`.
 
 ## Configuración (`.env`)
 
 | Variable | Obligatoria | Qué es |
 |---|---|---|
-| `SDPAY_API_TOKEN` | Sí | Token para consumir la API. Generar con `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
+| `AUTH_CLIENT_ID` / `AUTH_CLIENT_SECRET` | Sí | Credenciales del cliente para pedir el token (iguales a las del chatbot del equipo) |
+| `AUTH_JWT_SECRET` | Sí | Firma de los JWT, mínimo 32 caracteres (igual al del chatbot para compartir tokens). Generar con `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `AUTH_TOKEN_TTL_SECONDS` | No (3600) | Duración del token en segundos |
 | `LLM_PROVIDER` | Sí | `gemini`, `openai` (cualquier API compatible: OpenRouter, Groq, Ollama), `anthropic` o `mock` |
 | `LLM_MODEL` | Sí | Ej.: `gemini-flash-lite-latest` (~3 s por boleta) |
 | `LLM_API_KEY` | Sí | Gemini: https://aistudio.google.com/apikey |
@@ -70,28 +73,50 @@ La API se configura solo con variables de entorno (sin cambiar código):
 
 ## Autenticación
 
-Todos los endpoints de la API exigen `Authorization: Bearer <SDPAY_API_TOKEN>`. En Swagger: botón **Authorize**.
-La documentación (`/docs/` y `/openapi.json`) es pública.
+Igual a la del chatbot del equipo: **OAuth2 client credentials → JWT HS256** de corta vida.
+
+1. Pedir el token:
+   ```bash
+   curl -X POST http://127.0.0.1:8000/api/v1/auth/token \
+     -d grant_type=client_credentials -d client_id=$AUTH_CLIENT_ID -d client_secret=$AUTH_CLIENT_SECRET
+   ```
+   → `{"access_token": "<JWT>", "token_type": "bearer", "expires_in": 3600}`
+   (las credenciales también pueden ir en `Authorization: Basic base64(client_id:client_secret)`).
+2. Usarlo en el resto de la API: `Authorization: Bearer <access_token>`.
+3. Cuando vence (`TOKEN_EXPIRED`), pedir otro. No hay refresh token.
+
+- Con el **mismo `AUTH_JWT_SECRET`** que el chatbot, un token emitido por cualquiera de los dos servicios sirve en el otro.
+- En Swagger: botón **Authorize** → `client_id` + `client_secret` → Swagger pide y usa el token solo.
+- Sin `AUTH_*` configurado, los endpoints protegidos responden **503** (`AUTH_NOT_CONFIGURED`): nunca quedan abiertos.
+- La documentación (`/docs/` y `/openapi.json`) es pública.
 
 ## Errores
 
-Siempre `{"detail": "..."}`.
+`{"detail": "..."}`; los de autenticación como `{"detail": {"error_code": "...", "message": "..."}}`.
 
 | Código | Cuándo |
 |---|---|
-| 400 | Falta la imagen, base64 o JSON inválido, faltan `lineas` o `asignacion` |
-| 401 | Token ausente o inválido |
+| 400 | Falta la imagen, base64 o JSON inválido, faltan `lineas` o `asignacion`; `grant_type` no soportado |
+| 401 | `UNAUTHORIZED` (sin token), `INVALID_TOKEN`, `TOKEN_EXPIRED`, `INVALID_CLIENT` (credenciales malas en `/auth/token`) |
 | 405 | Método incorrecto |
 | 413 | Cuerpo mayor a 12 MB |
 | 422 | Imagen vacía, no soportada o mayor a 8 MB; asignación incompleta; configuración del LLM inválida |
 | 502 | Ningún modelo pudo leer la boleta |
+| 503 | `AUTH_NOT_CONFIGURED`: faltan las variables `AUTH_*` en el servidor |
 
 ---
+
+En los ejemplos, `TOKEN` es el `access_token` obtenido en `/api/v1/auth/token`:
+
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/auth/token -d grant_type=client_credentials \
+  -d client_id=$AUTH_CLIENT_ID -d client_secret=$AUTH_CLIENT_SECRET | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])")
+```
 
 ## `GET /boletas/api/estado/`
 
 ```bash
-curl -H "Authorization: Bearer $SDPAY_API_TOKEN" http://127.0.0.1:8000/boletas/api/estado/
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/boletas/api/estado/
 ```
 
 ```json
@@ -107,11 +132,11 @@ curl -H "Authorization: Bearer $SDPAY_API_TOKEN" http://127.0.0.1:8000/boletas/a
 Foto JPG, PNG o WEBP (máx. 8 MB), como archivo `boleta` (multipart) o `imagen_b64` (JSON, acepta `data:image/...;base64,`).
 
 ```bash
-curl -H "Authorization: Bearer $SDPAY_API_TOKEN" -F "boleta=@boleta.jpg" http://127.0.0.1:8000/boletas/api/escanear/
+curl -H "Authorization: Bearer $TOKEN" -F "boleta=@boleta.jpg" http://127.0.0.1:8000/boletas/api/escanear/
 ```
 
 ```bash
-curl -H "Authorization: Bearer $SDPAY_API_TOKEN" -H "Content-Type: application/json" \
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"imagen_b64\": \"$(base64 -w0 boleta.jpg)\"}" http://127.0.0.1:8000/boletas/api/escanear/
 ```
 
@@ -150,7 +175,7 @@ Respuesta:
 ## `POST /boletas/api/dividir/`
 
 ```bash
-curl -H "Authorization: Bearer $SDPAY_API_TOKEN" -H "Content-Type: application/json" -d '{
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{
   "lineas": [
     {"descripcion": "Lomo a lo pobre", "cantidad": 2, "precio_unitario": 8900, "total_linea": 17800},
     {"descripcion": "Papas fritas", "cantidad": 1, "precio_unitario": 4500, "total_linea": 4500},
@@ -195,6 +220,7 @@ Dockerfile         imagen del microservicio (gunicorn)
 config/            proyecto Django (settings, urls, wsgi)
 boletas/
   api.py           endpoints y Swagger
+  auth.py          autenticación OAuth2 client credentials → JWT (igual al chatbot)
   parser.py        lectura con el LLM (principal + respaldos), validación de sumas
   dividir.py       reparto exacto entre personas (mayor resto)
   prompt.txt       instrucciones del modelo (el texto de la boleta es dato, no instrucción)

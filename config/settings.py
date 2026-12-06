@@ -33,5 +33,9 @@ TIME_ZONE = "America/Santiago"
 # Una foto de 8 MB en base64 pesa ~11 MB: subir el límite de Django (2,5 MB por defecto).
 DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
 
-# Token para consumir la API (Authorization: Bearer ...). Sin token, todos los endpoints responden 401.
-SDPAY_API_TOKEN = os.environ.get("SDPAY_API_TOKEN", "")
+# Auth igual al chatbot del equipo: OAuth2 client credentials → JWT HS256 (boletas/auth.py).
+# Sin estas variables, los endpoints protegidos responden 503 (nunca quedan abiertos).
+AUTH_JWT_SECRET = os.environ.get("AUTH_JWT_SECRET", "")        # ≥ 32 caracteres; firma los JWT
+AUTH_CLIENT_ID = os.environ.get("AUTH_CLIENT_ID", "")
+AUTH_CLIENT_SECRET = os.environ.get("AUTH_CLIENT_SECRET", "")
+AUTH_TOKEN_TTL_SECONDS = int(os.environ.get("AUTH_TOKEN_TTL_SECONDS") or 3600)

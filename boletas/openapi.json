@@ -3,7 +3,7 @@
   "info": {
     "title": "SD Pay · API de boletas (OCR)",
     "version": "1.0.0",
-    "description": "Lee boletas con un LLM con visión y divide la cuenta entre personas.\n\n**Flujo típico:** `POST /boletas/api/escanear/` con la foto → la persona revisa (`requiere_revision`) → `POST /boletas/api/dividir/` con las `lineas` y quién consumió qué.\n\n- Montos en **CLP enteros**. Los precios de boletas chilenas incluyen IVA.\n- El modelo lee; el código valida las sumas.\n- **Ningún endpoint crea cobros**: el cobro siempre requiere confirmación humana.\n- Errores siempre como `{\"detail\": \"...\"}`.\n\n**Autenticación:** header `Authorization: Bearer <SDPAY_API_TOKEN>`. En esta página: botón **Authorize** → pegar el token."
+    "description": "Lee boletas con un LLM con visión y divide la cuenta entre personas.\n\n**Flujo típico:** `POST /boletas/api/escanear/` con la foto → la persona revisa (`requiere_revision`) → `POST /boletas/api/dividir/` con las `lineas` y quién consumió qué.\n\n- Montos en **CLP enteros**. Los precios de boletas chilenas incluyen IVA.\n- El modelo lee; el código valida las sumas.\n- **Ningún endpoint crea cobros**: el cobro siempre requiere confirmación humana.\n- Errores como `{\"detail\": \"...\"}`; los de autenticación como `{\"detail\": {\"error_code\": \"...\", \"message\": \"...\"}}`.\n\n**Autenticación** (igual al chatbot del equipo): OAuth2 *client credentials* → JWT HS256.\n1. `POST /api/v1/auth/token` con `client_id` y `client_secret` → `access_token` (dura `expires_in` segundos).\n2. Resto de la API: `Authorization: Bearer <access_token>`.\n\nEn esta página: botón **Authorize** → `client_id` + `client_secret` → Swagger pide y usa el token solo."
   },
   "servers": [
     {
@@ -17,16 +17,106 @@
   ],
   "tags": [
     {
+      "name": "Auth",
+      "description": "Obtener el token de acceso"
+    },
+    {
       "name": "Boletas",
       "description": "Lectura y división de boletas"
     }
   ],
   "security": [
     {
-      "bearerAuth": []
+      "ClientCredentials": []
     }
   ],
   "paths": {
+    "/api/v1/auth/token": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Obtener access token (OAuth2 client credentials)",
+        "operationId": "token",
+        "security": [],
+        "description": "Intercambia `client_id` + `client_secret` por un JWT de corta vida (por defecto 1 hora). Usarlo en el resto de la API como `Authorization: Bearer <access_token>`. Para \"recargar\", pedir otro token antes de que venza.\n\nLas credenciales van en el body (form) **o** en `Authorization: Basic base64(client_id:client_secret)`.\n\n```bash\ncurl -X POST /api/v1/auth/token -d grant_type=client_credentials -d client_id=... -d client_secret=...\n```",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "grant_type"
+                ],
+                "properties": {
+                  "grant_type": {
+                    "type": "string",
+                    "enum": [
+                      "client_credentials"
+                    ]
+                  },
+                  "client_id": {
+                    "type": "string"
+                  },
+                  "client_secret": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Token emitido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Token"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "grant_type distinto de client_credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAuth"
+                },
+                "example": {
+                  "detail": {
+                    "error_code": "UNSUPPORTED_GRANT_TYPE",
+                    "message": "Solo grant_type=client_credentials."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Credenciales inválidas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAuth"
+                },
+                "example": {
+                  "detail": {
+                    "error_code": "INVALID_CLIENT",
+                    "message": "Credenciales inválidas."
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthNoConfigurada"
+          }
+        }
+      }
+    },
     "/boletas/api/estado/": {
       "get": {
         "tags": [
@@ -51,6 +141,9 @@
           },
           "405": {
             "$ref": "#/components/responses/MetodoIncorrecto"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthNoConfigurada"
           }
         }
       }
@@ -166,6 +259,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthNoConfigurada"
           }
         }
       }
@@ -230,6 +326,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthNoConfigurada"
           }
         }
       }
@@ -237,22 +336,58 @@
   },
   "components": {
     "securitySchemes": {
-      "bearerAuth": {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Valor de `SDPAY_API_TOKEN` del `.env` del servidor."
+      "ClientCredentials": {
+        "type": "oauth2",
+        "description": "Ingresa client_id y client_secret; Swagger pide el token a /api/v1/auth/token y lo envía como Bearer.",
+        "flows": {
+          "clientCredentials": {
+            "tokenUrl": "/api/v1/auth/token",
+            "scopes": {}
+          }
+        }
       }
     },
     "responses": {
       "NoAutenticado": {
-        "description": "Token ausente o inválido",
+        "description": "Falta el token, es inválido o expiró",
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string",
+              "example": "Bearer"
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/Error"
+              "$ref": "#/components/schemas/ErrorAuth"
             },
-            "example": {
-              "detail": "Token inválido o ausente: envía Authorization: Bearer <token>."
+            "examples": {
+              "sin_token": {
+                "value": {
+                  "detail": {
+                    "error_code": "UNAUTHORIZED",
+                    "message": "Falta el header Authorization: Bearer <token>."
+                  }
+                }
+              },
+              "expirado": {
+                "value": {
+                  "detail": {
+                    "error_code": "TOKEN_EXPIRED",
+                    "message": "Token expirado: pide uno nuevo en /api/v1/auth/token."
+                  }
+                }
+              },
+              "invalido": {
+                "value": {
+                  "detail": {
+                    "error_code": "INVALID_TOKEN",
+                    "message": "Token inválido."
+                  }
+                }
+              }
             }
           }
         }
@@ -266,6 +401,22 @@
             },
             "example": {
               "detail": "Método no permitido, usa POST."
+            }
+          }
+        }
+      },
+      "AuthNoConfigurada": {
+        "description": "El servidor no tiene AUTH_* configurado (falla cerrado)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorAuth"
+            },
+            "example": {
+              "detail": {
+                "error_code": "AUTH_NOT_CONFIGURED",
+                "message": "Falta configurar AUTH_JWT_SECRET, AUTH_CLIENT_ID y AUTH_CLIENT_SECRET."
+              }
             }
           }
         }
@@ -791,6 +942,47 @@
             "items": {
               "$ref": "#/components/schemas/Parte"
             }
+          }
+        }
+      },
+      "ErrorAuth": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "error_code": {
+                "type": "string",
+                "enum": [
+                  "UNAUTHORIZED",
+                  "INVALID_TOKEN",
+                  "TOKEN_EXPIRED",
+                  "INVALID_CLIENT",
+                  "UNSUPPORTED_GRANT_TYPE",
+                  "AUTH_NOT_CONFIGURED"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Token": {
+        "type": "object",
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "JWT HS256 con claims sub, iat y exp"
+          },
+          "token_type": {
+            "type": "string",
+            "example": "bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "example": 3600
           }
         }
       }
