@@ -11,6 +11,10 @@ load_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or "solo-para-desarrollo-cambiar-en-produccion"
 DEBUG = (os.environ.get("DJANGO_DEBUG") or "true").lower() == "true"
 ALLOWED_HOSTS = [h.strip() for h in (os.environ.get("DJANGO_ALLOWED_HOSTS") or "127.0.0.1,localhost").split(",") if h.strip()]
+# Cloud Run asigna la URL al desplegar (https://<servicio>-<hash>.<región>.run.app) y define K_SERVICE:
+# en ese caso se acepta cualquier subdominio .run.app sin configurar nada.
+if os.environ.get("K_SERVICE"):
+    ALLOWED_HOSTS.append(".run.app")
 
 INSTALLED_APPS = ["boletas"]
 

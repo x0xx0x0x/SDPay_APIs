@@ -42,6 +42,15 @@ docker run --rm -p 8000:8000 --env-file .env sdpay-apis
 - Puerto distinto: `-e PORT=9000 -p 9000:9000`.
 - Desde otro contenedor en la misma red de Docker: `http://<nombre-del-contenedor>:8000`.
 
+## Despliegue en un servidor
+
+La API se configura solo con variables de entorno (sin cambiar código):
+
+- `SDPAY_API_TOKEN`, `LLM_*`, `DJANGO_SECRET_KEY` y `DJANGO_DEBUG=false` en el entorno del servidor (o en su gestor de secretos).
+- `DJANGO_ALLOWED_HOSTS` con el dominio o IP por el que se llama a la API.
+- En Cloud Run la URL `*.run.app` se acepta sola (Cloud Run define `K_SERVICE`) y el puerto se toma de `PORT`.
+- Quien consume la API (p. ej. el backend del equipo) guarda la URL y el token en su propio entorno y llama de servidor a servidor con `Authorization: Bearer <token>`.
+
 ## Configuración (`.env`)
 
 | Variable | Obligatoria | Qué es |
